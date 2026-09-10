@@ -1,10 +1,15 @@
+#![allow(warnings)]
+use crate::db::*;
+use crate::logging::Logs;
 use axum::http::StatusCode;
+use base64::engine::{
+    GeneralPurpose,
+    general_purpose::{self, URL_SAFE_NO_PAD},
+};
 use derive_macros::Bindable;
 use fred::clients::Client;
-use serde::{Serialize, Deserialize};
+use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, postgres::PgArguments, query::QueryAs};
-use crate::logging::Logs;
-use crate::db::*;
 use uuid::Uuid;
 /* ===== CONSTS ===== */
 
@@ -14,6 +19,10 @@ pub const LOGS_PTH_STR: &'static str = "/var/lib/hermes_objs/logs/log.db";
 
 pub const BLACKLIST_STR: &'static str = "jwt:blacklist:";
 pub const INVITES_BLACKLIST_STR: &'static str = "jwt:blacklist:invites:";
+
+pub const PLACE_HOLDER_UUID: Uuid = Uuid::nil();
+
+pub const EDE: GeneralPurpose = URL_SAFE_NO_PAD;
 
 /* ===== TRAITS ===== */
 
@@ -27,14 +36,16 @@ pub trait Bindable {
     fn bind_values<'lftm>(
         &'lftm self,
         query: QueryAs<'lftm, Postgres, Self, PgArguments>,
-        bind_val: BindVal)
-        -> QueryAs<'lftm, Postgres, Self, PgArguments>
-        where Self: Sized;
+        bind_val: BindVal,
+    ) -> QueryAs<'lftm, Postgres, Self, PgArguments>
+    where
+        Self: Sized;
 }
 
-pub trait Logging<I, O> 
-where O: serde::Serialize,
-I: serde::Serialize
+pub trait Logging<I, O>
+where
+    O: serde::Serialize,
+    I: serde::Serialize,
 {
     fn log_if_err(self, logs: &mut Logs<I, O>) -> Self;
 }
@@ -54,32 +65,33 @@ pub enum TokenType {
     Refresh,
 }
 
-#[derive(Debug, sqlx::Type, Serialize, Deserialize)]
+#[derive(Debug, sqlx::Type, Serialize, Deserialize, PartialEq)]
 #[sqlx(type_name = "relation_t")]
 pub enum RelationT {
-    Friends, 
-    Pending, 
+    Friends,
+    Pending,
     Blocked,
 }
 #[derive(Debug, sqlx::Type, Serialize, Deserialize, Clone, PartialEq)]
 #[sqlx(type_name = "privilege_t")]
 pub enum PrivilegeT {
-    Proprietor, 
-    Consumer, 
+    Consumer,
+    Proprietor,
 }
 
-#[derive(Debug, sqlx::Type, Serialize, Deserialize)]
+#[derive(Debug, sqlx::Type, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[sqlx(type_name = "rank_t")]
 pub enum RankT {
-    Owner, 
-    Admin, 
     User,
+    Admin,
+    Owner,
 }
 
 /* ===== STRUCTS ===== */
 
 pub struct Res<T>
-where T: Serialize
+where
+    T: Serialize,
 {
     pub status: StatusCode,
     pub success: bool,
@@ -90,7 +102,7 @@ where T: Serialize
 #[derive(sqlx::FromRow, Serialize, Deserialize, Bindable, Clone)]
 #[ids = "id"]
 pub struct User {
-    pub id: Option<Uuid>,
+    pub id: Uuid,
     pub nickname: String,
     pub prv: PrivilegeT,
     pub username: String,
@@ -98,18 +110,10 @@ pub struct User {
     pub pfp: Option<Uuid>,
 }
 
-#[derive(Serialize, Deserialize)]
-pub struct StrippedUser {
-    pub id: Option<Uuid>,
-    pub nicname: String,
-    pub prv: PrivilegeT,
-    pub pfp: Option<Uuid>,
-}
-
 #[derive(sqlx::FromRow, Serialize, Deserialize, Bindable)]
 #[ids = "id"]
 pub struct Group {
-    pub id: Option<Uuid>,
+    pub id: Uuid,
     pub name: String,
     pub is_dm: bool,
     pub gp: Option<Uuid>,
@@ -118,27 +122,21 @@ pub struct Group {
 #[derive(sqlx::FromRow, Serialize, Deserialize, Bindable)]
 #[ids = "id"]
 pub struct Message {
-    pub id: Option<i32>,
+    pub id: i32,
     pub message: Option<String>,
-    pub files: Option<Vec<Vec<u8>>>,
     pub group_id: Uuid,
-    pub user_id: Uuid,
+    pub user_id: Option<Uuid>,
 }
 
 #[derive(sqlx::FromRow, Serialize, Deserialize, Bindable)]
 #[ids = "id"]
 pub struct Object {
-  pub id: Option<Uuid>,
-  pub hash : String,
-  pub rel_path: String,
-  pub mime_type: String,
-  pub size_bytes: i64,
-  pub creation_timestamp: i64,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct ObjectIds {
-    pub ids: Vec<Uuid>,
+    pub id: Uuid,
+    pub hash: String,
+    pub rel_path: String,
+    pub mime_type: String,
+    pub size_bytes: i64,
+    pub creation_timestamp: i64,
 }
 
 #[derive(sqlx::FromRow, Serialize, Deserialize, Bindable)]
@@ -151,6 +149,15 @@ pub struct Group_Member {
 }
 
 #[derive(sqlx::FromRow, Serialize, Deserialize, Bindable)]
+#[ids = "id"]
+pub struct Group_Invite {
+    pub id: Uuid,
+    pub group_id: Uuid,
+    pub user_id: Uuid,
+    pub rank: RankT,
+}
+
+#[derive(sqlx::FromRow, Serialize, Deserialize, Bindable)]
 #[ids = "message_id;object_id"]
 #[include_ids(true)]
 pub struct Message_Object {
@@ -158,10 +165,12 @@ pub struct Message_Object {
     pub object_id: Uuid,
 }
 
+#[derive(sqlx::FromRow, Serialize, Deserialize, Bindable)]
+#[ids = "relating_user;related_user"]
 pub struct Relation {
-    relating_user: Uuid,
-    related_user: Uuid,
-    state: RelationT,
+    pub relating_user: Uuid,
+    pub related_user: Uuid,
+    pub state: RelationT,
 }
 
 #[derive(Clone)]
@@ -188,4 +197,3 @@ pub struct PrivClaims {
     pub iat: usize,
     pub exp: usize,
 }
-

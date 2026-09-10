@@ -48,9 +48,9 @@ pub async fn login(State(inf): State<AppState>, Json(data): Json<LoginCred>) -> 
     frst.username == data.username && 
     frst.password == data.password
     {
-        let access = create_jwt(frst.id.expect("uuid has to be set in the id field"), TokenType::Access, &inf.jwt_secret)
+        let access = create_jwt(frst.id, TokenType::Access, &inf.jwt_secret)
         .await.map_err(|_| GenericErr::Internal(InternalError::DecodeEncodeErr))?;
-        let refresh = create_jwt(frst.id.expect("uuid has to be set in the id field"), TokenType::Refresh, &inf.jwt_secret)
+        let refresh = create_jwt(frst.id, TokenType::Refresh, &inf.jwt_secret)
         .await.map_err(|_| GenericErr::Internal(InternalError::DecodeEncodeErr))?;
 
         let dta = UserTokenObj {
@@ -114,12 +114,6 @@ pub async fn refresh(State(inf): State<AppState>, Json(data): Json<RefreshBody>)
 pub async fn sign_up(auth: AuthInvite, inf: State<AppState>, Json(data): Json<SignupCred>) -> Result<Res<UserTokenObj>, GenericErr> {
     let key = format!("{INVITES_BLACKLIST_STR}{}", auth.claims.jti);
     let ttl = auth.claims.exp as i64 - OffsetDateTime::now_utc().unix_timestamp() + 60;
-    let unset_blacklist = async |err: GenericErr| -> GenericErr {
-        return match inf.redis_client.del::<u8, &str>(&key).await {
-            Ok(_k) => err,
-            Err(_e) => GenericErr::Internal(InternalError::UncleanRedisError),
-        };
-    };
 
     if ttl <= 0 {
         return Err(GenericErr::Auth(AuthError::InvalidToken));
@@ -129,40 +123,34 @@ pub async fn sign_up(auth: AuthInvite, inf: State<AppState>, Json(data): Json<Si
         return Err(GenericErr::Auth(AuthError::InvalidNickname));
     }
 
+    if data.username.trim().len() < 3 || data.password.trim().len() < 3 {
+        return Err(GenericErr::Internal(InternalError::InvalidAccountCredentials));
+    }
+
     inf.redis_client
     .set::<(), _, _>(&key, 1, Some(fred::types::Expiration::EX(ttl)), None, false)
     .await.map_err(|_| GenericErr::Internal(InternalError::RedisError))?;
 
-    let usr = inf.ps_interface.insert::<User>(User { 
-        id: None, 
+    let usr = inf.ps_interface.insert::<User>(&[User { 
+        id: PLACE_HOLDER_UUID, 
         nickname: data.nickname, 
         prv: auth.claims.priv_level, 
         username: data.username, 
         password: data.password, 
-        pfp: None })
-    .await.map_err(|_| GenericErr::Internal(InternalError::DbError))?;
+        pfp: None }], false)
+    .await.map_err(|_| GenericErr::Internal(InternalError::DbError))?
+    .into_iter().next().ok_or(GenericErr::Internal(InternalError::DbError))?;
 
-    let id = if let Some(id_val) = usr.id {
-        id_val
-    }
-    else {
-        return Err(unset_blacklist(GenericErr::Internal(InternalError::DbError)).await);
-    };
+    let access: String = create_jwt(usr.id, TokenType::Access, &inf.jwt_secret).await.map_err(|_| GenericErr::Internal(InternalError::DecodeEncodeErr))?;
 
-    let access: String = match create_jwt(id, TokenType::Access, &inf.jwt_secret).await {
-        Ok(k) => k,
-        Err(_e) => {return Err(unset_blacklist(GenericErr::Internal(InternalError::DecodeEncodeErr)).await);},
-    };
-
-    let refresh: String = match create_jwt(id, TokenType::Refresh, &inf.jwt_secret).await {
-        Ok(k) => k,
-        Err(_e) => {return Err(unset_blacklist(GenericErr::Internal(InternalError::DecodeEncodeErr)).await);},
-    };
+    let refresh: String = create_jwt(usr.id, TokenType::Refresh, &inf.jwt_secret).await.map_err(|_| GenericErr::Internal(InternalError::DecodeEncodeErr))?;
 
     let dta = UserTokenObj {
         user_data: usr,
         token_data: TokenPair { access_tkn: access, refresh_tkn: refresh }
     };
+
+    inf.redis_client.del::<u8, &str>(&key).await.map_err(|_| GenericErr::Internal(InternalError::RedisError))?;
 
     Ok(
         Res{ 

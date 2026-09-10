@@ -1,4 +1,3 @@
-
 #[derive(Clone)]
 pub enum AuthError {
     MissingToken,
@@ -8,18 +7,25 @@ pub enum AuthError {
     ExpiredToken,
     InvalidNickname,
     InvalidPrivilige,
+    SelfInvite,
+    UserUnreachable,
+    NonOwner,
 }
 
 pub enum InternalError {
     DbError,
     RedisError,
-    UncleanRedisError,
     DecodeEncodeErr,
     OperationsError,
     NoMatches,
     BadRequest,
     BodyTooLarge,
     UnknownType,
+    EmptyMessage,
+    DuplicateData,
+    DetachedOwner,
+    DetachingOperation,
+    InvalidAccountCredentials,
 }
 
 pub enum GenericErr {
