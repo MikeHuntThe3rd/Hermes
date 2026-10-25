@@ -1,45 +1,141 @@
-use crate::{logging::Logs, types::*};
+use std::ops::DerefMut;
+
+use crate::{logging::Logs, responses::error_t::InternalError, types::*};
 use sqlx::{
-    Encode, FromRow, Pool, Postgres, QueryBuilder, Sqlite,
+    Acquire, Encode, FromRow, IntoArguments, PgConnection, Pool, Postgres, QueryBuilder, Sqlite,
+    Transaction,
+    pool::PoolConnection,
     postgres::{PgArguments, PgConnectOptions, PgPoolOptions, PgRow},
-    query::{Query, QueryAs},
+    query::Query,
     sqlite::{self, SqliteConnectOptions},
 };
 
+trait Connect {
+    type Conn<'a>: DerefMut<Target = PgConnection> + Send
+    where
+        Self: 'a;
+
+    async fn conn(&mut self) -> Result<Self::Conn<'_>, InternalError>;
+}
+
 #[derive(Clone)]
-pub struct PsInterface {
+pub struct PgInterface<C> {
+    connector: C,
+}
+
+#[derive(Clone)]
+pub struct DbPool {
     pool: Pool<Postgres>,
 }
 
-#[derive(Clone)]
-pub struct LiteInterface {
-    conn: Pool<Sqlite>,
+impl Connect for DbPool {
+    type Conn<'a> = PoolConnection<Postgres>;
+
+    async fn conn(&mut self) -> Result<Self::Conn<'_>, InternalError> {
+        return self
+            .pool
+            .acquire()
+            .await
+            .map_err(|_| InternalError::DbError);
+    }
 }
 
-impl PsInterface {
-    pub async fn new() -> Result<PsInterface, sqlx::Error> {
-        let opt = PgConnectOptions::new()
-            .socket("/run/postgresql")
-            .username(
-                &std::env::var("PS_USERNAME")
-                    .expect("a PS_USERNAME enviroment variable is expected"),
-            )
-            .database("records_ps");
-
-        let conn_pool = PgPoolOptions::new()
-            .max_connections(10)
-            .connect_with(opt.clone())
-            .await?;
-
-        return Ok(PsInterface { pool: conn_pool });
+impl PgInterface<DbPool> {
+    pub async fn begin_transaction(&mut self) -> Result<PgInterface<DbTransaction>, InternalError> {
+        return Ok(PgInterface { connector: DbTransaction {
+            conn: self
+                .connector
+                .pool
+                .begin()
+                .await
+                .map_err(|_| InternalError::DbError)?,
+        } });
     }
 
-    pub async fn insert<T>(&self, data: &[T], insert_all: bool) -> Result<Vec<T>, sqlx::Error>
+    pub async fn new(opt: PgConnectOptions) -> Result<PgInterface<DbPool>, sqlx::Error> {
+        let conn_pool = PgPoolOptions::new()
+            .max_connections(20)
+            .connect_with(opt)
+            .await?;
+
+        return Ok(Self {
+            connector: DbPool { pool: conn_pool },
+        });
+    }
+}
+
+pub struct DbTransaction {
+    conn: Transaction<'static, Postgres>,
+}
+
+impl Connect for DbTransaction {
+    type Conn<'a>
+        = &'a mut PgConnection
+    where
+        Self: 'a;
+
+    async fn conn(&mut self) -> Result<Self::Conn<'_>, InternalError> {
+        return Ok(&mut *self.conn);
+    }
+}
+
+impl PgInterface<DbTransaction> {
+    // pub async fn begin_nested_transaction(&mut self) -> Result<DbTransaction, InternalError> {
+    //     return Ok(DbTransaction {
+    //         conn: self
+    //             .connector
+    //             .conn
+    //             .begin()
+    //             .await
+    //             .map_err(|_| InternalError::DbError)?,
+    //     });
+    // }
+
+    pub async fn commit(self) -> Result<(), InternalError> {
+        return self
+            .connector
+            .conn
+            .commit()
+            .await
+            .map_err(|_| InternalError::DbError);
+    }
+
+    pub async fn rollback(self) -> Result<(), InternalError> {
+        return self
+            .connector
+            .conn
+            .rollback()
+            .await
+            .map_err(|_| InternalError::DbError);
+    }
+}
+
+impl<C: Connect> PgInterface<C> {
+    pub async fn insert_one<T>(&mut self, data: T, insert_all: bool) -> Result<T, InternalError>
     where
         T: Bindable + for<'r> FromRow<'r, PgRow> + Send + Unpin,
     {
-        if data.first().is_none() {
-            return Err(sqlx::Error::InvalidArgument("cant form a query without data".to_string()));
+        return self
+            .insert_many(&[data], insert_all)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or(InternalError::NoMatches);
+    }
+
+    pub async fn insert_many<T>(
+        &mut self,
+        data: &[T],
+        insert_all: bool,
+    ) -> Result<Vec<T>, InternalError>
+    where
+        T: Bindable + for<'r> FromRow<'r, PgRow> + Send + Unpin,
+    {
+        let mut conn = self.connector.conn().await?;
+
+        if data.is_empty() {
+            let _msg = sqlx::Error::InvalidArgument("cant form a query without data".to_string());
+            return Err(InternalError::DbError);
         }
         let cols = if insert_all {
             T::columns()
@@ -65,14 +161,13 @@ impl PsInterface {
                 let inp = format!("${index}");
                 if i == 0 {
                     sepr_outer.push_unseparated(inp);
-                }
-                else {
+                } else {
                     sepr_outer.push(inp);
                 }
 
                 index += 1;
             });
-            
+
             sepr_outer.push_unseparated(")");
         }
 
@@ -83,19 +178,25 @@ impl PsInterface {
             query = generic.bind_values(query, BindVal::BASE);
         }
 
-        let res = query.fetch_all(&self.pool).await?;
+        let res = query
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(|_| InternalError::DbError)?;
 
-        if res.first().is_none() {
-            return Err(sqlx::Error::InvalidArgument("no rows were inserted".to_string()));
+        if res.is_empty() {
+            let _msg = sqlx::Error::InvalidArgument("no rows were inserted".to_string());
+            return Err(InternalError::DbError);
         }
 
         Ok(res)
     }
 
-    pub async fn update<T>(&self, data: T) -> Result<T, sqlx::Error>
+    pub async fn update_one<T>(&mut self, data: T) -> Result<T, InternalError>
     where
         T: Bindable + for<'r> FromRow<'r, PgRow> + Send + Unpin,
     {
+        let mut conn = self.connector.conn().await?;
+
         let mut sql: QueryBuilder<Postgres> = QueryBuilder::new("UPDATE ");
         sql.push(T::table_name()).push(" SET (");
 
@@ -128,15 +229,20 @@ impl PsInterface {
         sql.push(") RETURNING *;");
 
         let query = data.bind_values(sql.build_query_as::<T>(), BindVal::ALL);
-        let res = query.fetch_one(&self.pool).await?;
+        let res = query
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|_| InternalError::DbError)?;
         Ok(res)
     }
 
-    pub async fn delete<I, T>(&self, id_s: &[I]) -> Result<Vec<T>, sqlx::Error>
+    pub async fn delete_many<I, T>(&mut self, id_s: &[I]) -> Result<Vec<T>, InternalError>
     where
         I: for<'q> Encode<'q, Postgres> + sqlx::Type<sqlx::Postgres>,
         T: Bindable + for<'r> FromRow<'r, PgRow> + Send + Unpin,
     {
+        let mut conn = self.connector.conn().await?;
+
         let mut sql: QueryBuilder<Postgres> = QueryBuilder::new("DELETE FROM ");
         sql.push(T::table_name()).push(" WHERE (");
 
@@ -158,23 +264,46 @@ impl PsInterface {
         for val in id_s {
             query = query.bind(val);
         }
-        let res = query.fetch_all(&self.pool).await?;
+        let res = query
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(|_| InternalError::DbError)?;
         Ok(res)
     }
 
-    pub async fn select<I, T>(&self, id_s: Option<(&[&str], &[I])>) -> Result<Vec<T>, sqlx::Error>
+    pub async fn select_one<I, T>(&mut self, id_s: (&[&str], &[I])) -> Result<T, InternalError>
     where
         I: for<'q> Encode<'q, Postgres> + sqlx::Type<sqlx::Postgres>,
         T: Bindable + for<'r> FromRow<'r, PgRow> + Send + Unpin,
     {
+        return self
+            .select_many(Some(id_s), Some(1))
+            .await?
+            .into_iter()
+            .next()
+            .ok_or(InternalError::NoMatches);
+    }
+
+    pub async fn select_many<I, T>(
+        &mut self,
+        id_s: Option<(&[&str], &[I])>,
+        limit: Option<i32>,
+    ) -> Result<Vec<T>, InternalError>
+    where
+        I: for<'q> Encode<'q, Postgres> + sqlx::Type<sqlx::Postgres>,
+        T: Bindable + for<'r> FromRow<'r, PgRow> + Send + Unpin,
+    {
+        let mut conn = self.connector.conn().await?;
+
         let mut sql: QueryBuilder<Postgres> = QueryBuilder::new("SELECT * FROM ");
         sql.push(T::table_name());
 
         if let Some(some_id_s) = id_s {
             if some_id_s.0.len() != some_id_s.1.len() {
-                return Err(sqlx::Error::InvalidArgument(
+                let _msg = sqlx::Error::InvalidArgument(
                     "given tuple arrays have different sizes".to_string(),
-                ));
+                );
+                return Err(InternalError::DbError);
             }
 
             sql.push(" WHERE (");
@@ -191,33 +320,60 @@ impl PsInterface {
                 sepr.push_bind(param);
             });
 
-            sql.push(");");
-        } else {
-            sql.push(";");
+            sql.push(") ORDER BY ");
+
+            let mut sepr = sql.separated(", ");
+            for id in some_id_s.0 {
+                sepr.push(T::table_name().to_string() + "." + id + " DESC");
+            }
         }
 
-        let res = sql.build_query_as::<T>().fetch_all(&self.pool).await?;
+        if let Some(lm) = limit {
+            sql.push(" LIMIT ".to_string() + &lm.to_string());
+        }
+
+        sql.push(";");
+
+        let res = sql
+            .build_query_as::<T>()
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(|_| InternalError::DbError)?;
         Ok(res)
     }
 
     pub async fn generic_exec(
-        &self,
+        &mut self,
         query: Query<'_, Postgres, PgArguments>,
-    ) -> Result<(), sqlx::Error> {
-        query.execute(&self.pool).await?;
+    ) -> Result<(), InternalError> {
+        let mut conn = self.connector.conn().await?;
+        query
+            .execute(&mut *conn)
+            .await
+            .map_err(|_| InternalError::DbError)?;
         Ok(())
     }
 
-    pub async fn generic_fetch<T>(
-        &self,
-        query: QueryAs<'_, Postgres, T, PgArguments>,
-    ) -> Result<Vec<T>, sqlx::Error>
+    pub async fn generic_fetch<F, O, A>(
+        &mut self,
+        query: sqlx::query::Map<'_, Postgres, F, A>,
+    ) -> Result<Vec<O>, InternalError>
     where
-        T: for<'r> FromRow<'r, PgRow> + Send + Unpin,
+        F: FnMut(PgRow) -> Result<O, sqlx::Error> + Send,
+        O: Send + Unpin,
+        A: Send + IntoArguments<Postgres>,
     {
-        let res = query.fetch_all(&self.pool).await?;
-        Ok(res)
+        let mut conn = self.connector.conn().await?;
+        query
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(|_| InternalError::DbError)
     }
+}
+
+#[derive(Clone)]
+pub struct LiteInterface {
+    _conn: Pool<Sqlite>,
 }
 
 impl LiteInterface {
@@ -239,7 +395,7 @@ impl LiteInterface {
 
         sqlx::query(initalizer_sql).execute(&pool).await?;
 
-        return Ok(LiteInterface { conn: pool });
+        return Ok(LiteInterface { _conn: pool });
     }
 
     pub async fn insert<I, O>(&self, logs: Logs<I, O>) -> Result<(), sqlx::Error>
@@ -262,7 +418,7 @@ impl LiteInterface {
             sqlx::query(sql2).bind(req).bind(res)
         };
 
-        query.execute(&self.conn).await?;
+        query.execute(&self._conn).await?;
 
         return Ok(());
     }

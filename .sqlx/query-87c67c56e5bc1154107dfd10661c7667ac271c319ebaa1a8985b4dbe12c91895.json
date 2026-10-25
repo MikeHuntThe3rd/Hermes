@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT * FROM\n            dm_invites WHERE dm_invites.recipient = $1 \n            ORDER BY dm_invites.id DESC LIMIT 50;",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "dm_invites",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "dm_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "dm_invites",
+            "name": "dm_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "recipient",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "dm_invites",
+            "name": "recipient"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "87c67c56e5bc1154107dfd10661c7667ac271c319ebaa1a8985b4dbe12c91895"
+}

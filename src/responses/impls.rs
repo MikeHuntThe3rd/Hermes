@@ -55,13 +55,21 @@ impl IntoResponse for AuthError {
                 "provided username does not meet the required 3 character limit",
             ),
             AuthError::SelfInvite => (StatusCode::UNAUTHORIZED, "you cannot invite yourself"),
+            AuthError::SelfOp => (
+                StatusCode::UNAUTHORIZED,
+                "you cannot perform this operation on yourself",
+            ),
             AuthError::UserUnreachable => (
                 StatusCode::FORBIDDEN,
                 "the associated user with this request cannot be reached",
             ),
             AuthError::NonOwner => (
                 StatusCode::FORBIDDEN,
-                "the associated data is owned by a different user",
+                "the associated data or state is owned or controlled by a different user",
+            ),
+            AuthError::Blocked => (
+                StatusCode::FORBIDDEN,
+                "the user you are trying to reach blocked you ",
             ),
         };
 
@@ -95,7 +103,7 @@ impl IntoResponse for InternalError {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal operations in the server failed",
             ),
-            InternalError::NoMatches => (StatusCode::NOT_FOUND, "no row matched the given data"),
+            InternalError::NoMatches => (StatusCode::NO_CONTENT, "no row matched the given data"),
             InternalError::BadRequest => (
                 StatusCode::BAD_REQUEST,
                 "the request body was incorrectly formatted",

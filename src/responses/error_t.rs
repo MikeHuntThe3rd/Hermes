@@ -8,10 +8,13 @@ pub enum AuthError {
     InvalidNickname,
     InvalidPrivilige,
     SelfInvite,
+    SelfOp,
     UserUnreachable,
     NonOwner,
+    Blocked,
 }
 
+#[derive(Debug, PartialEq)]
 pub enum InternalError {
     DbError,
     RedisError,

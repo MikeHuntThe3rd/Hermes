@@ -2,6 +2,7 @@ pub mod delete;
 pub mod get;
 pub mod patch;
 pub mod post;
+pub mod ws;
 
 use crate::AppState;
 use serde::{Deserialize, Serialize};
@@ -10,7 +11,7 @@ use uuid::Uuid;
 
 use crate::{
     responses::error_t::InternalError,
-    types::{Group, Group_Member, RankT},
+    types::{Guild_Member, RankT},
 };
 
 #[derive(Serialize, Deserialize, FromRow)]
@@ -41,30 +42,15 @@ pub struct Msg {
     pub message: Option<String>,
 }
 
-pub async fn fetch_group(inf: AppState, group_id: &Uuid) -> Result<Group, InternalError> {
-    let groups: Vec<Group> = inf
-        .ps_interface
-        .select(Some((&["id"], &[group_id])))
-        .await
-        .map_err(|_| InternalError::DbError)?;
-
-    let first = groups.into_iter().next().ok_or(InternalError::NoMatches)?;
-
-    return Ok(first);
-}
-
-pub async fn fetch_group_member(
-    inf: AppState,
-    group_id: &Uuid,
+pub async fn fetch_guild_member(
+    mut state: AppState,
+    guild_id: &Uuid,
     member_id: &Uuid,
-) -> Result<Group_Member, InternalError> {
-    let groups: Vec<Group_Member> = inf
-        .ps_interface
-        .select(Some((&["group_id", "member_id"], &[group_id, member_id])))
-        .await
-        .map_err(|_| InternalError::DbError)?;
+) -> Result<Guild_Member, InternalError> {
+    let member: Guild_Member = state
+        .pg_interface
+        .select_one((&["guild_id", "member_id"], &[guild_id, member_id]))
+        .await?;
 
-    let first = groups.into_iter().next().ok_or(InternalError::NoMatches)?;
-
-    return Ok(first);
+    return Ok(member);
 }
